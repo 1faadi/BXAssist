@@ -13,9 +13,11 @@ function ensureDataDir() {
   }
 }
 
-type EmployeeRow = {
+export type EmployeeRow = {
   deviceUid: number
   name: string
+  /** YYYY-MM-DD of earliest punch on device (proxy for admit date). Empty if unknown. */
+  firstPunchDate: string
 }
 
 export type AttendanceDailyRow = {
@@ -57,14 +59,15 @@ export function loadEmployees(): EmployeeRow[] {
   return data.map((r) => ({
     deviceUid: Number(r[0]),
     name: r[1] || '',
+    firstPunchDate: r[2] || '',
   }))
 }
 
 export function saveEmployees(rows: EmployeeRow[]) {
   ensureDataDir()
-  const csvRows: string[][] = [['deviceUid', 'name']]
+  const csvRows: string[][] = [['deviceUid', 'name', 'firstPunchDate']]
   for (const r of rows) {
-    csvRows.push([String(r.deviceUid), r.name ?? ''])
+    csvRows.push([String(r.deviceUid), r.name ?? '', r.firstPunchDate ?? ''])
   }
   fs.writeFileSync(EMPLOYEES_CSV, toCsv(csvRows), 'utf8')
 }

@@ -11,7 +11,7 @@ import {
 const DEVICE_PORT = process.env.K50_PORT ? Number(process.env.K50_PORT) : 4370
 const DEVICE_TZ = process.env.K50_TZ || 'Asia/Karachi'
 
-// Allowed device UIDs (whitelist)
+// Allowed device UIDs for attendance sync only
 const ALLOWED_UIDS = new Set([
   1, 5, 6, 7, 9, 11, 12, 13, 14, 15, 16, 17, 18, 20, 61, 62, 63, 68, 70, 29, 49,
 ])
@@ -53,18 +53,75 @@ function formatDateLocal(date: Date, tz: string): string {
   return `${y}-${m}-${d}`
 }
 
+/** Fetch every enrolled user from all devices into employees.csv (no UID filter). */
+export async function syncK50Employees(): Promise<{ count: number }> {
+  ensureConfig()
+
+  const employees = loadEmployees()
+  const byUid = new Map(employees.map((e) => [e.deviceUid, e]))
+  // Attendance logs use device userId, which can differ from internal uid.
+  const punchIdToUid = new Map<number, number>()
+
+  for (const ip of DEVICE_IPS) {
+    const zkUsers = await fetchUsers({ ip, port: DEVICE_PORT })
+
+    for (const u of zkUsers) {
+      const deviceUid = Number(u.uid ?? 0)
+      if (!deviceUid) continue
+      const name =
+        (typeof u.name === 'string' && u.name) ||
+        (typeof u.username === 'string' && u.username) ||
+        (typeof u.fullName === 'string' && u.fullName) ||
+        `User ${deviceUid}`
+
+      const punchId = Number(u.userId ?? u.uid ?? 0)
+      if (punchId) punchIdToUid.set(punchId, deviceUid)
+
+      const existing = byUid.get(deviceUid)
+      if (existing) {
+        existing.name = name
+      } else {
+        byUid.set(deviceUid, { deviceUid, name, firstPunchDate: '' })
+      }
+    }
+  }
+
+  // First punch date = earliest attendance log (device has no admit/hire field).
+  const firstByUid = new Map<number, string>()
+  for (const ip of DEVICE_IPS) {
+    const logs = await fetchAttendance({ ip, port: DEVICE_PORT })
+    for (const log of logs) {
+      const punchId = log.userId
+      if (!punchId) continue
+      const deviceUid = punchIdToUid.get(punchId)
+      if (!deviceUid) continue
+      const localDate = formatDateLocal(log.timestamp, DEVICE_TZ)
+      const prev = firstByUid.get(deviceUid)
+      if (!prev || localDate < prev) firstByUid.set(deviceUid, localDate)
+    }
+  }
+
+  for (const [uid, first] of firstByUid) {
+    const row = byUid.get(uid)
+    if (!row) continue
+    if (!row.firstPunchDate || first < row.firstPunchDate) {
+      row.firstPunchDate = first
+    }
+  }
+
+  const list = Array.from(byUid.values()).sort((a, b) => a.deviceUid - b.deviceUid)
+  saveEmployees(list)
+  return { count: list.length }
+}
+
 /**
- * Sync from K50 device into local CSV "excel-like" files.
- * - employees.csv: deviceUid, name
- * - attendance_daily.csv: date, deviceUid, name, checkInIso, checkOutIso
- *
- * First punch of the day => check-in
- * Last punch of the day  => check-out
+ * Sync attendance from K50 (whitelist UIDs only).
+ * Also refreshes names for those allowed UIDs in employees.csv.
  */
 export async function syncK50() {
   ensureConfig()
 
-  // 1) Sync employees
+  // 1) Sync employees (whitelist only — attendance names)
   const employees = loadEmployees()
   const byUid = new Map(employees.map((e) => [e.deviceUid, e]))
   let totalInserted = 0
@@ -75,26 +132,26 @@ export async function syncK50() {
     const zkUsers = await fetchUsers(config)
 
     for (const u of zkUsers) {
-      const deviceUid = Number((u as any).uid ?? (u as any).userId ?? 0)
+      const deviceUid = Number(u.uid ?? u.userId ?? 0)
       if (!deviceUid || !ALLOWED_UIDS.has(deviceUid)) continue
       const name =
-        (u as any).name ||
-        (u as any).username ||
-        (u as any).fullName ||
+        (typeof u.name === 'string' && u.name) ||
+        (typeof u.username === 'string' && u.username) ||
+        (typeof u.fullName === 'string' && u.fullName) ||
         `User ${deviceUid}`
 
       const existing = byUid.get(deviceUid)
       if (existing) {
         existing.name = name
       } else {
-        byUid.set(deviceUid, { deviceUid, name })
+        byUid.set(deviceUid, { deviceUid, name, firstPunchDate: '' })
       }
     }
   }
 
   saveEmployees(Array.from(byUid.values()))
 
-  // 2) Sync attendance logs from all devices.
+  // 2) Sync attendance logs from all devices (whitelist only).
   // We always read the full log list from each device and rebuild the
   // per-day aggregation, so historical data is always complete.
 
@@ -131,7 +188,10 @@ export async function syncK50() {
         deviceUid,
         name,
         punchIso: iso,
-        sourceIp: (log.raw as any)?.ip || ip,
+        sourceIp:
+          log.raw && typeof log.raw === 'object' && 'ip' in log.raw
+            ? String((log.raw as { ip?: unknown }).ip ?? ip)
+            : ip,
       })
 
       if (!existing) {

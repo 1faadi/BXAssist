@@ -5,7 +5,7 @@ export type ZKRawAttendance = {
   timestamp?: string
   time?: string
   checkTime?: string
-  [key: string]: any
+  [key: string]: unknown
 }
 
 export type AttendanceLog = {

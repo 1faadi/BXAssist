@@ -106,7 +106,8 @@ function extractFieldValue(text: string, label: string): string {
 }
 
 /**
- * Check if a message is a daily report from the given user
+ * Check if a message is a daily report authored by the given user
+ * (Reporter field only — not Reporting To)
  */
 function isUserDailyReport(blocks: unknown[] | undefined, userId: string): boolean {
   if (!blocks || !Array.isArray(blocks)) return false
@@ -115,7 +116,8 @@ function isUserDailyReport(blocks: unknown[] | undefined, userId: string): boole
     const b = block as Record<string, unknown>
     if (b.type === 'section' && Array.isArray(b.fields)) {
       for (const field of b.fields as Array<{ text?: string }>) {
-        if (field.text?.includes(userMention)) return true
+        const text = field.text ?? ''
+        if (text.includes('*Reporter:*') && text.includes(userMention)) return true
       }
     }
   }

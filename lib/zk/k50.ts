@@ -8,8 +8,9 @@ import type { AttendanceLog, User as ZKUser } from './types'
 const ZKLib = require('zklib-js')
 
 const DEFAULT_PORT = 4370
-const SOCKET_TIMEOUT = 5000
-const INACTIVITY_TIMEOUT = 5000
+// ponytail: large ATT logs (~20k+) need >5s or zklib returns a silent partial buffer
+const SOCKET_TIMEOUT = 30_000
+const INACTIVITY_TIMEOUT = 30_000
 
 export type DeviceConnectionConfig = {
   ip: string
@@ -59,21 +60,50 @@ export async function fetchAttendance(
   config: DeviceConnectionConfig
 ): Promise<AttendanceLog[]> {
   return withClient(config, async (client) => {
-    const res = await client.getAttendances()
-    const rows: any[] = Array.isArray(res) ? res : res?.data || []
+    // zklib-js can resolve early with a partial buffer on timeout; compare to device count.
+    let expectedLogs: number | null = null
+    try {
+      const info = await client.getInfo()
+      if (info && typeof info.logCounts === 'number') {
+        expectedLogs = info.logCounts
+      }
+    } catch {
+      // non-fatal — still attempt the pull
+    }
+
+    const res: unknown = await client.getAttendances()
+    const rows = attendanceRowsFromResponse(res)
+
+    if (expectedLogs !== null && rows.length < Math.floor(expectedLogs * 0.95)) {
+      throw new Error(
+        `Incomplete attendance read from ${config.ip}: got ${rows.length}/${expectedLogs} logs`
+      )
+    }
 
     return rows.map((r) => ({
       // For your K50, zklib-js exposes the user as deviceUserId (string)
-      userId: Number(
-        r?.deviceUserId ?? r?.uid ?? r?.userId ?? r?.user_id ?? 0
-      ),
+      userId: Number(r.deviceUserId ?? r.uid ?? r.userId ?? r.user_id ?? 0),
       // And the time as recordTime (localized string)
       timestamp: new Date(
-        r?.recordTime || r?.timestamp || r?.time || r?.checkTime || Date.now()
+        String(r.recordTime ?? r.timestamp ?? r.time ?? r.checkTime ?? Date.now())
       ),
       raw: r,
     }))
   })
+}
+
+function attendanceRowsFromResponse(res: unknown): Record<string, unknown>[] {
+  if (Array.isArray(res)) {
+    return res.filter(isPlainRecord)
+  }
+  if (isPlainRecord(res) && Array.isArray(res.data)) {
+    return res.data.filter(isPlainRecord)
+  }
+  return []
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 
