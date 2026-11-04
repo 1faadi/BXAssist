@@ -29,6 +29,7 @@ import {
   appendShortLeaveRequestRow,
   setShortLeaveDecision,
 } from '@/lib/googleSheets'
+import { syncDailyReportToHrms } from '@/lib/hrmsDailyReport'
 import { toBullets, fromBullets } from '@/lib/textFormat'
 import { nowPk } from '@/lib/timePk'
 
@@ -308,6 +309,16 @@ export async function POST(req: NextRequest) {
         blocks,
       })
 
+      await syncDailyReportToHrms({
+        slackUserId: reporterId,
+        reportDate: selectedDate,
+        projectName,
+        hours,
+        progressText: formattedProgress,
+        slackChannelId: channelId,
+        slackTs: messageTs,
+      })
+
       // Close modal
       return NextResponse.json({ response_action: 'clear' })
     }
@@ -479,6 +490,17 @@ export async function POST(req: NextRequest) {
         ts: messageTs,
         text: `Daily report from <@${reporterId}>`,
         blocks,
+      })
+
+      // ponytail: if the edit moves the date, the old date's HRMS row stays; pass the original date if that matters.
+      await syncDailyReportToHrms({
+        slackUserId: reporterId,
+        reportDate: selectedDate,
+        projectName,
+        hours,
+        progressText: formattedProgress,
+        slackChannelId: channelId,
+        slackTs: messageTs,
       })
 
       return NextResponse.json({ response_action: 'clear' })

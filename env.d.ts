@@ -23,6 +23,10 @@ declare namespace NodeJS {
     SLACK_OVERTIME_CHANNEL_ID?: string // Channel ID where overtime requests are posted
     SLACK_SHORT_LEAVE_CHANNEL_ID?: string // Channel ID where short leave requests are posted
 
+    // HRMS: daily reports are mirrored to HRMS (daily-report-ingest edge function)
+    HRMS_DAILY_REPORT_URL?: string // e.g. https://<project-ref>.supabase.co/functions/v1/daily-report-ingest
+    HRMS_DAILY_REPORT_TOKEN?: string // Same value as DAILY_REPORT_INGEST_TOKEN in HRMS
+
     // Attendance security
     APP_BASE_URL: string // Base URL for generating signed attendance links (e.g., https://bx-assist.vercel.app)
     OFFICE_IP_ALLOWLIST?: string // Comma-separated list of public office IP addresses
