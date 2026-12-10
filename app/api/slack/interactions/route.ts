@@ -31,10 +31,53 @@ import {
 } from '@/lib/googleSheets'
 import { syncDailyReportToHrms } from '@/lib/hrmsDailyReport'
 import { runAfterResponse } from '@/lib/afterResponse'
+import { createHrmsLeave, readHrmsRequestId, reviewHrmsLeave } from '@/lib/hrmsLeave'
 import { toBullets, fromBullets } from '@/lib/textFormat'
 import { nowPk } from '@/lib/timePk'
 
 const LEAVE_CHANNEL_ID = process.env.SLACK_LEAVE_CHANNEL_ID
+
+/**
+ * Leave cards posted after the HRMS link carry the HRMS request id in their
+ * Approve/Reject buttons. Record the decision in HRMS first; if HRMS refuses it
+ * (own request, already decided) or cannot be reached, tell the clicker privately
+ * and return false so the card and Google Sheet are left unchanged.
+ * Cards without an id (posted before the link) return true straight away.
+ */
+async function recordHrmsLeaveDecision(
+  payload: any,
+  buttonValue: string | undefined,
+  approved: boolean
+): Promise<boolean> {
+  const requestId = readHrmsRequestId(buttonValue)
+  if (!requestId) return true
+
+  const result = await reviewHrmsLeave({
+    requestId,
+    approverSlackId: payload.user.id,
+    status: approved ? 'approved' : 'rejected',
+  })
+
+  let notice: string | undefined
+  if (result.status === 'rejected') {
+    notice = `❌ ${result.error}`
+  } else if (result.status === 'unavailable') {
+    notice =
+      '⚠️ HRMS is not reachable right now, so this decision was not saved. Please try again in a minute.'
+  } else if (result.status === 'ok' && result.data.alreadyDecided) {
+    notice = `⚠️ Already decided in HRMS: ${result.data.status}.`
+  }
+  if (!notice) return true
+
+  // Slack ignores the HTTP body of a button click, so reply with an ephemeral message.
+  const channel = payload.container?.channel_id || payload.channel?.id
+  if (channel) {
+    await slackClient.chat
+      .postEphemeral({ channel, user: payload.user.id, text: notice })
+      .catch((error) => console.warn('Could not send HRMS decision notice:', error))
+  }
+  return false
+}
 
 if (!LEAVE_CHANNEL_ID) {
   throw new Error('SLACK_LEAVE_CHANNEL_ID is not set')
@@ -67,6 +110,25 @@ export async function POST(req: NextRequest) {
       const toDate: string = state.leave_to_date.value.selected_date
       const reason: string = state.reason.value.value
       const slackUserId: string = payload.user.id
+
+      // Record in HRMS first: its validation (unlinked Slack account, duplicate or
+      // overlapping leave, past date, holiday, reason length) shows in the form and
+      // nothing is posted. If HRMS is unreachable the request still goes to Slack.
+      const hrms = await createHrmsLeave({
+        slackUserId,
+        leaveType: 'full-day',
+        startDate: fromDate,
+        endDate: toDate,
+        reason,
+      })
+      if (hrms.status === 'rejected') {
+        return NextResponse.json({
+          response_action: 'errors',
+          errors: { reason: hrms.error },
+        })
+      }
+      const hrmsRequestId = hrms.status === 'ok' ? hrms.data.requestId : undefined
+      const decisionValue = hrmsRequestId ? JSON.stringify({ hrmsRequestId }) : undefined
 
       // Post message in card format (similar to check-in/out) with Approve/Reject buttons
       const message = await slackClient.chat.postMessage({
@@ -121,6 +183,7 @@ export async function POST(req: NextRequest) {
                 },
                 style: 'primary',
                 action_id: 'leave_approve',
+                ...(decisionValue && { value: decisionValue }),
               },
               {
                 type: 'button',
@@ -130,6 +193,7 @@ export async function POST(req: NextRequest) {
                 },
                 style: 'danger',
                 action_id: 'leave_reject',
+                ...(decisionValue && { value: decisionValue }),
               },
             ],
           },
@@ -783,13 +847,23 @@ export async function POST(req: NextRequest) {
 
       const requesterId: string = payload.user.id
 
-      // Get requester's display name (for Google Sheets only)
-      const requesterInfo = await slackClient.users.info({ user: requesterId })
-      const employeeName =
-        (requesterInfo.user?.profile as any)?.real_name ||
-        (requesterInfo.user?.profile as any)?.display_name ||
-        payload.user.username ||
-        requesterId
+      // Record in HRMS first (see the full-day leave handler above for why).
+      const hrms = await createHrmsLeave({
+        slackUserId: requesterId,
+        leaveType: 'short-leave',
+        startDate: fromDate,
+        endDate: toDate,
+        startTime: timeFrom,
+        endTime: timeTo,
+        reason,
+      })
+      if (hrms.status === 'rejected') {
+        return NextResponse.json({
+          response_action: 'errors',
+          errors: { sl_reason: hrms.error },
+        })
+      }
+      const hrmsRequestId = hrms.status === 'ok' ? hrms.data.requestId : undefined
 
       // Get short leave channel ID
       const shortLeaveChannelId = process.env.SLACK_SHORT_LEAVE_CHANNEL_ID
@@ -867,6 +941,7 @@ export async function POST(req: NextRequest) {
                 value: JSON.stringify({
                   channelId: shortLeaveChannelId,
                   messageTs: messageTs,
+                  ...(hrmsRequestId && { hrmsRequestId }),
                 }),
               },
               {
@@ -880,6 +955,7 @@ export async function POST(req: NextRequest) {
                 value: JSON.stringify({
                   channelId: shortLeaveChannelId,
                   messageTs: messageTs,
+                  ...(hrmsRequestId && { hrmsRequestId }),
                 }),
               },
             ],
@@ -909,8 +985,15 @@ export async function POST(req: NextRequest) {
       })
 
       // Save to Google Sheets after replying, so Slack gets its answer within 3s
-      await runAfterResponse('short leave request sheet row', () =>
-        appendShortLeaveRequestRow({
+      await runAfterResponse('short leave request sheet row', async () => {
+        const requesterInfo = await slackClient.users.info({ user: requesterId })
+        const employeeName =
+          (requesterInfo.user?.profile as any)?.real_name ||
+          (requesterInfo.user?.profile as any)?.display_name ||
+          payload.user.username ||
+          requesterId
+
+        await appendShortLeaveRequestRow({
           timestamp: nowIso,
           slackUserId: requesterId,
           employeeName,
@@ -923,7 +1006,7 @@ export async function POST(req: NextRequest) {
           slackMessageTs: ts,
           slackChannelId: channelId,
         })
-      )
+      })
 
       // Close modal
       return NextResponse.json({ response_action: 'clear' })
@@ -1553,6 +1636,10 @@ export async function POST(req: NextRequest) {
         const decision: 'Approved' | 'Rejected' =
           action.action_id === 'sl_approve' ? 'Approved' : 'Rejected'
 
+        if (!(await recordHrmsLeaveDecision(payload, action.value, decision === 'Approved'))) {
+          return new NextResponse('', { status: 200 })
+        }
+
         // Update Google Sheets (check if already decided)
         const decisionResult = await setShortLeaveDecision({
           channelId,
@@ -1736,6 +1823,10 @@ export async function POST(req: NextRequest) {
 
       if (!channelId || !messageTs) {
         return new NextResponse('Missing channel/ts', { status: 400 })
+      }
+
+      if (!(await recordHrmsLeaveDecision(payload, action.value, decision === 'Approved'))) {
+        return new NextResponse('', { status: 200 })
       }
 
       // Get manager (approver) info
