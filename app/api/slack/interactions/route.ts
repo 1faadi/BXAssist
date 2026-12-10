@@ -30,6 +30,7 @@ import {
   setShortLeaveDecision,
 } from '@/lib/googleSheets'
 import { syncDailyReportToHrms } from '@/lib/hrmsDailyReport'
+import { runAfterResponse } from '@/lib/afterResponse'
 import { toBullets, fromBullets } from '@/lib/textFormat'
 import { nowPk } from '@/lib/timePk'
 
@@ -66,14 +67,6 @@ export async function POST(req: NextRequest) {
       const toDate: string = state.leave_to_date.value.selected_date
       const reason: string = state.reason.value.value
       const slackUserId: string = payload.user.id
-
-      // Get employee's display name
-      const userInfo = await slackClient.users.info({ user: slackUserId })
-      const employeeName =
-        (userInfo.user?.profile as any)?.real_name ||
-        (userInfo.user?.profile as any)?.display_name ||
-        payload.user.username ||
-        slackUserId
 
       // Post message in card format (similar to check-in/out) with Approve/Reject buttons
       const message = await slackClient.chat.postMessage({
@@ -147,17 +140,26 @@ export async function POST(req: NextRequest) {
       const channelId = message.channel as string
       const nowIso = new Date().toISOString()
 
-      // Save to Google Sheets (no leaveType)
-      await appendLeaveRequestRow({
-        timestamp: nowIso,
-        slackUserId,
-        employeeName,
-        fromDate,
-        toDate,
-        reason,
-        status: 'Pending',
-        slackMessageTs: ts,
-        slackChannelId: channelId,
+      // Save to Google Sheets (no leaveType) after replying, so Slack gets its answer within 3s
+      await runAfterResponse('leave request sheet row', async () => {
+        const userInfo = await slackClient.users.info({ user: slackUserId })
+        const employeeName =
+          (userInfo.user?.profile as any)?.real_name ||
+          (userInfo.user?.profile as any)?.display_name ||
+          payload.user.username ||
+          slackUserId
+
+        await appendLeaveRequestRow({
+          timestamp: nowIso,
+          slackUserId,
+          employeeName,
+          fromDate,
+          toDate,
+          reason,
+          status: 'Pending',
+          slackMessageTs: ts,
+          slackChannelId: channelId,
+        })
       })
 
       // Close modal
@@ -309,15 +311,17 @@ export async function POST(req: NextRequest) {
         blocks,
       })
 
-      await syncDailyReportToHrms({
-        slackUserId: reporterId,
-        reportDate: selectedDate,
-        projectName,
-        hours,
-        progressText: formattedProgress,
-        slackChannelId: channelId,
-        slackTs: messageTs,
-      })
+      await runAfterResponse('daily report HRMS sync', () =>
+        syncDailyReportToHrms({
+          slackUserId: reporterId,
+          reportDate: selectedDate,
+          projectName,
+          hours,
+          progressText: formattedProgress,
+          slackChannelId: channelId,
+          slackTs: messageTs,
+        })
+      )
 
       // Close modal
       return NextResponse.json({ response_action: 'clear' })
@@ -493,15 +497,17 @@ export async function POST(req: NextRequest) {
       })
 
       // ponytail: if the edit moves the date, the old date's HRMS row stays; pass the original date if that matters.
-      await syncDailyReportToHrms({
-        slackUserId: reporterId,
-        reportDate: selectedDate,
-        projectName,
-        hours,
-        progressText: formattedProgress,
-        slackChannelId: channelId,
-        slackTs: messageTs,
-      })
+      await runAfterResponse('daily report HRMS sync', () =>
+        syncDailyReportToHrms({
+          slackUserId: reporterId,
+          reportDate: selectedDate,
+          projectName,
+          hours,
+          progressText: formattedProgress,
+          slackChannelId: channelId,
+          slackTs: messageTs,
+        })
+      )
 
       return NextResponse.json({ response_action: 'clear' })
     }
@@ -679,20 +685,22 @@ export async function POST(req: NextRequest) {
         blocks: channelMessageBlocksWithButtons as any,
       })
 
-      // Save to Google Sheets
-      await appendOvertimeRequestRow({
-        timestamp: nowIso,
-        slackUserId: requesterId,
-        employeeName,
-        projectName,
-        assignedByUserId,
-        hours,
-        minutes,
-        reason,
-        status: 'Pending',
-        slackMessageTs: ts,
-        slackChannelId: channelId,
-      })
+      // Save to Google Sheets after replying, so Slack gets its answer within 3s
+      await runAfterResponse('overtime request sheet row', () =>
+        appendOvertimeRequestRow({
+          timestamp: nowIso,
+          slackUserId: requesterId,
+          employeeName,
+          projectName,
+          assignedByUserId,
+          hours,
+          minutes,
+          reason,
+          status: 'Pending',
+          slackMessageTs: ts,
+          slackChannelId: channelId,
+        })
+      )
 
       // Close modal
       return NextResponse.json({ response_action: 'clear' })
@@ -900,20 +908,22 @@ export async function POST(req: NextRequest) {
         blocks: buildChannelMessageBlocks(true, ts) as any,
       })
 
-      // Save to Google Sheets
-      await appendShortLeaveRequestRow({
-        timestamp: nowIso,
-        slackUserId: requesterId,
-        employeeName,
-        fromDate,
-        toDate,
-        timeFrom,
-        timeTo,
-        reason,
-        status: 'Pending',
-        slackMessageTs: ts,
-        slackChannelId: channelId,
-      })
+      // Save to Google Sheets after replying, so Slack gets its answer within 3s
+      await runAfterResponse('short leave request sheet row', () =>
+        appendShortLeaveRequestRow({
+          timestamp: nowIso,
+          slackUserId: requesterId,
+          employeeName,
+          fromDate,
+          toDate,
+          timeFrom,
+          timeTo,
+          reason,
+          status: 'Pending',
+          slackMessageTs: ts,
+          slackChannelId: channelId,
+        })
+      )
 
       // Close modal
       return NextResponse.json({ response_action: 'clear' })
@@ -1026,8 +1036,8 @@ export async function POST(req: NextRequest) {
       const ts = message.ts as string
       const channelId = message.channel as string
 
-      // Save to Google Sheets (optional)
-      try {
+      // Save to Google Sheets (optional) after replying, so Slack gets its answer within 3s
+      await runAfterResponse('standup sheet row', async () => {
         const { appendStandupRow } = await import('@/lib/googleSheets')
         await appendStandupRow({
           timestamp: nowIso,
@@ -1040,10 +1050,7 @@ export async function POST(req: NextRequest) {
           slackMessageTs: ts,
           slackChannelId: channelId,
         })
-      } catch (sheetsError) {
-        // Log but don't fail if Sheets logging fails
-        console.warn('Could not save standup to Google Sheets:', sheetsError)
-      }
+      })
 
       // Close modal
       return NextResponse.json({ response_action: 'clear' })
