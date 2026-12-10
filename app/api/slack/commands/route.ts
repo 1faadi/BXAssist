@@ -196,16 +196,10 @@ export async function POST(req: NextRequest) {
                 type: 'plain_text',
                 text: 'Reason',
               },
-              hint: {
-                type: 'plain_text',
-                text: '3–130 characters (HRMS limit).',
-              },
               element: {
                 type: 'plain_text_input',
                 action_id: 'value',
                 multiline: true,
-                min_length: 3,
-                max_length: 130,
               },
             },
           ],
@@ -431,16 +425,10 @@ export async function POST(req: NextRequest) {
                 type: 'plain_text',
                 text: 'Reason',
               },
-              hint: {
-                type: 'plain_text',
-                text: '3–130 characters (HRMS limit).',
-              },
               element: {
                 type: 'plain_text_input',
                 action_id: 'value',
                 multiline: true,
-                min_length: 3,
-                max_length: 130,
               },
             },
           ],
